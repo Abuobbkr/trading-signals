@@ -23,7 +23,7 @@ def format_fx_price(pair: str, price: float) -> str:
 
 
 def check_daily_ema50(pair: str, yf_symbol: str) -> dict | None:
-    """Fetch 1D candles and return whether the latest close is above or below EMA 50."""
+    """Fetch 1D candles, check EMA 50 status, and get previous day's High & Low."""
     try:
         df = yf.Ticker(yf_symbol).history(period="1y", interval="1d")
     except Exception as exc:
@@ -36,7 +36,7 @@ def check_daily_ema50(pair: str, yf_symbol: str) -> dict | None:
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
-    df = df.dropna(subset=["Close"]).copy()
+    df = df.dropna(subset=["Close", "High", "Low"]).copy()
     if len(df) < 50:
         return None
 
@@ -58,6 +58,20 @@ def check_daily_ema50(pair: str, yf_symbol: str) -> dict | None:
     pct_diff = ((close_price - ema50_val) / ema50_val) * 100
     candle_date = str(df.index[-1])[:10]
 
+    # Pick previous completed daily candle (e.g., Dec 1 candle when today is Dec 2)
+    today_utc = datetime.now(timezone.utc).date()
+    latest_candle_date = pd.Timestamp(df.index[-1]).date()
+
+    if latest_candle_date >= today_utc and len(df) >= 2:
+        prev_day_candle = df.iloc[-2]
+        prev_day_date = str(df.index[-2])[:10]
+    else:
+        prev_day_candle = df.iloc[-1]
+        prev_day_date = str(df.index[-1])[:10]
+
+    prev_high = float(prev_day_candle["High"])
+    prev_low = float(prev_day_candle["Low"])
+
     return {
         "pair": pair,
         "close": close_price,
@@ -66,20 +80,33 @@ def check_daily_ema50(pair: str, yf_symbol: str) -> dict | None:
         "pct_diff": pct_diff,
         "fresh_cross": fresh_cross,
         "date": candle_date,
+        "prev_high": prev_high,
+        "prev_low": prev_low,
+        "prev_date": prev_day_date,
     }
 
 
 def format_lines(items: list[dict]) -> str:
-    """Format pair rows for Discord embed description."""
+    """Format pair rows with EMA 50 status and Previous Day High/Low."""
     if not items:
         return "_None_"
 
-    return "\n".join(
-        f"`{m['pair']:<7}` Price: **{format_fx_price(m['pair'], m['close'])}** | "
-        f"EMA50: `{format_fx_price(m['pair'], m['ema50'])}` (**{m['pct_diff']:+.2f}%**)"
-        + (" 🆕" if m["fresh_cross"] else "")
-        for m in items
-    )
+    rows = []
+    for m in items:
+        pair = m["pair"]
+        cross_tag = " 🆕" if m["fresh_cross"] else ""
+        line1 = (
+            f"**`{pair}`** — Price: **{format_fx_price(pair, m['close'])}** | "
+            f"EMA50: `{format_fx_price(pair, m['ema50'])}` (**{m['pct_diff']:+.2f}%**){cross_tag}"
+        )
+        line2 = (
+            f"↳ Prev Day (`{m['prev_date']}`): "
+            f"High **`{format_fx_price(pair, m['prev_high'])}`** | "
+            f"Low **`{format_fx_price(pair, m['prev_low'])}`**"
+        )
+        rows.append(f"{line1}\n{line2}")
+
+    return "\n\n".join(rows)
 
 
 def send_to_discord(webhook_url: str, results: list[dict], total_scanned: int) -> None:
@@ -103,7 +130,7 @@ def send_to_discord(webhook_url: str, results: list[dict], total_scanned: int) -
         "description": format_lines(below),
         "color": 0xE74C3C,  # Red
         "footer": {
-            "text": f"Timeframe: 1D • Date: {as_of_date} • 🆕 = Fresh cross"
+            "text": f"Timeframe: 1D • Current Bar: {as_of_date} • 🆕 = Fresh cross"
         },
     }
 
