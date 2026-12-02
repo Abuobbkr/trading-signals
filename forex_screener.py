@@ -23,7 +23,7 @@ def format_fx_price(pair: str, price: float) -> str:
 
 
 def check_daily_ema50(pair: str, yf_symbol: str) -> dict | None:
-    """Fetch 1D candles, check EMA 50 status, and get previous day's High & Low."""
+    """Fetch 1D candles, check EMA 50 status, Previous Day High/Low, and liquidity sweeps."""
     try:
         df = yf.Ticker(yf_symbol).history(period="1y", interval="1d")
     except Exception as exc:
@@ -36,7 +36,7 @@ def check_daily_ema50(pair: str, yf_symbol: str) -> dict | None:
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
-    df = df.dropna(subset=["Close", "High", "Low"]).copy()
+    df = df.dropna(subset=["Open", "High", "Low", "Close"]).copy()
     if len(df) < 50:
         return None
 
@@ -58,19 +58,36 @@ def check_daily_ema50(pair: str, yf_symbol: str) -> dict | None:
     pct_diff = ((close_price - ema50_val) / ema50_val) * 100
     candle_date = str(df.index[-1])[:10]
 
-    # Pick previous completed daily candle (e.g., Dec 1 candle when today is Dec 2)
+    # Compare today's active candle against previous completed daily candle
     today_utc = datetime.now(timezone.utc).date()
     latest_candle_date = pd.Timestamp(df.index[-1]).date()
 
     if latest_candle_date >= today_utc and len(df) >= 2:
         prev_day_candle = df.iloc[-2]
         prev_day_date = str(df.index[-2])[:10]
+        prev_high = float(prev_day_candle["High"])
+        prev_low = float(prev_day_candle["Low"])
+
+        current_high = float(latest["High"])
+        current_low = float(latest["Low"])
+
+        sweeped_high = current_high > prev_high
+        sweeped_low = current_low < prev_low
     else:
+        # Weekend fallback when no live daily candle is open
         prev_day_candle = df.iloc[-1]
         prev_day_date = str(df.index[-1])[:10]
+        prev_high = float(prev_day_candle["High"])
+        prev_low = float(prev_day_candle["Low"])
+        sweeped_high = False
+        sweeped_low = False
 
-    prev_high = float(prev_day_candle["High"])
-    prev_low = float(prev_day_candle["Low"])
+    # Setup detection based on EMA 50 trend + Previous Day High/Low sweep
+    setup_alert = None
+    if not is_above and sweeped_high:
+        setup_alert = "🚨 **Sweeped High — Let's look for SELL**"
+    elif is_above and sweeped_low:
+        setup_alert = "🚨 **Sweeped Low — Let's look for BUY**"
 
     return {
         "pair": pair,
@@ -83,11 +100,12 @@ def check_daily_ema50(pair: str, yf_symbol: str) -> dict | None:
         "prev_high": prev_high,
         "prev_low": prev_low,
         "prev_date": prev_day_date,
+        "setup_alert": setup_alert,
     }
 
 
 def format_lines(items: list[dict]) -> str:
-    """Format pair rows with EMA 50 status and Previous Day High/Low."""
+    """Format pair rows with EMA 50 status, Previous Day High/Low, and sweep alerts."""
     if not items:
         return "_None_"
 
@@ -104,7 +122,10 @@ def format_lines(items: list[dict]) -> str:
             f"High **`{format_fx_price(pair, m['prev_high'])}`** | "
             f"Low **`{format_fx_price(pair, m['prev_low'])}`**"
         )
-        rows.append(f"{line1}\n{line2}")
+        if m["setup_alert"]:
+            rows.append(f"{line1}\n{line2}\n↳ {m['setup_alert']}")
+        else:
+            rows.append(f"{line1}\n{line2}")
 
     return "\n\n".join(rows)
 
@@ -114,8 +135,17 @@ def send_to_discord(webhook_url: str, results: list[dict], total_scanned: int) -
     if not webhook_url:
         raise ValueError("DISCORD_WEBHOOK_FOREX secret is missing.")
 
-    above = sorted([r for r in results if r["is_above"]], key=lambda x: x["pct_diff"], reverse=True)
-    below = sorted([r for r in results if not r["is_above"]], key=lambda x: x["pct_diff"])
+    # Pin pairs with active sweep alerts to the top of each section
+    above = sorted(
+        [r for r in results if r["is_above"]],
+        key=lambda x: (bool(x["setup_alert"]), x["pct_diff"]),
+        reverse=True,
+    )
+    below = sorted(
+        [r for r in results if not r["is_above"]],
+        key=lambda x: (bool(x["setup_alert"]), -x["pct_diff"]),
+        reverse=True,
+    )
 
     as_of_date = results[0]["date"] if results else datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
